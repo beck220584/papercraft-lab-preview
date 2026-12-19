@@ -64,7 +64,7 @@ function pickFocus(cx, cy) {
 // The kit's pinch only changes view.dist round a fixed target, so zooming always centred on the monster. Here the
 // camera TARGET is slid toward the ground point under the pinch midpoint (or the wheel cursor) by the same factor
 // the distance just changed by - the whole camera rig scales about that point, so the spot under your fingers
-// stays put on screen while everything else grows round it. Single-finger drag/orbit are untouched; round 19 adds the two-finger pan (PAN_LIMIT .. twoFinger below). A double tap restores the
+// stays put on screen while everything else grows round it. Round 20 re-maps the drags (map-app style): see MAP-APP GESTURES below. A double tap restores the
 // opening view (position, angle, zoom) in one go; because a single tap is the kit's fold gesture, the second tap
 // first re-asserts the fold state the first tap found, cancelling its toggle before the hinges have moved far.
 {
@@ -72,17 +72,24 @@ function pickFocus(cx, cy) {
   const DEF = { yaw: H.view.yaw, pitch: H.view.pitch, dist: H.view.dist, tx: H.target.x, ty: H.target.y, tz: H.target.z };
   const canvas = H.renderer.domElement, myPtrs = new Map();
   let pinchPt = null, pinchT = -1e4, wheelPt = null, wheelT = -1e4, lastDist = H.view.dist;
-  let lastTapT = -1e4, lastTapXY = null, pairOpen = true, pendingReset = false, two = null;   // two = the live two-finger gesture state (see twoFinger below), null with fewer than two fingers
-  // ---- round 19 (MAX): two-finger PAN. Two fingers that keep their distance slide the camera TARGET across the screen plane (distance, yaw and pitch untouched = a pure pan);
-  // a real change of finger distance is still the zoom of round 13/18 (zoom-to-point + pickFocus); both at once are split OrbitControls-DOLLY_PAN style (pan from the midpoint's travel, dolly from the distance ratio).
-  // The kit's own pinch handler is bypassed while two fingers are down (stopPropagation in the capture phase) because it zooms on every pixel of distance jitter, which a pan must not.
+  let lastTapT = -1e4, lastTapXY = null, pairOpen = true, pendingReset = false, two = null;   // two = the live two-finger gesture state (see twoFingerStep below), null with fewer than two fingers
+  // ---- round 20 (MAX): MAP-APP GESTURES.   one finger drag = PAN (camera target slides across the screen plane; distance, yaw, pitch untouched; the round-19 pan, PAN_LIMIT unchanged)
+  //                                         two fingers: pinch (distance) = ZOOM (round 13/18: zoom-to-point + pickFocus + DOF), twist (angle of the finger line) = YAW, both fingers sliding up/down (midpoint) = PITCH
+  //                                         the midpoint's horizontal motion does nothing.   desktop: left drag = pan, right drag or Shift + left drag = orbit, wheel = zoom.
+  // The kit's single-pointer orbit and two-finger pinch are bypassed: two fingers are stopped in the capture phase (twoFingerStep evaluates them once per step from BOTH fingers' latest positions),
+  // and a single finger's orbit is undone every step (restoreOrbit) while the kit still sees the move, so its own tap test (a tap folds / unfolds) keeps working unchanged.
   const PAN_LIMIT = { x: 25, z: 25, y0: 2, y1: 30 };   /* target limits while panning: |x| <= 25, |z| <= 25 (ground plane), 2 <= y <= 30. A target already outside (zoom-to-point can reach +-60) is never pulled in, only not pushed further out */
-  const PAN_ARM_PX = 8, PAN_ZOOM_RATIO = 0.6;           /* the pan starts once the finger midpoint has travelled 8 px AND more than 0.6 x the finger-distance change (a one-finger-dominant pinch moves the midpoint by half the distance change, so it stays a zoom) */
-  const ZOOM_DEADBAND = 0.04;                           /* finger-distance change (natural-log units, ~4 %) ignored as jitter before zoom starts; only the excess beyond it is applied, so there is no jump */
+  const TAP_PX = 6;                                     /* a single finger / left button that has moved this far (cumulative) is a drag = pan, not a tap: the kit's own tap threshold */
+  const TWIST_YAW_K = 1.0;                              /* yaw degrees per degree of rotation of the line between the two fingers (clockwise twist -> the scene turns clockwise); negative flips the direction */
+  const ORBIT = { yawK: 0.15, pitchK: 0.12, pitchMin: 40, pitchMax: 55 };   /* the kit's orbit feel and pitch range: deg per px; used by the two-finger slide (pitch) and the desktop orbit (both) */
+  const ZOOM_DEADBAND = 0.04;                           /* two-finger distance change (natural-log units, ~4 %) that must be passed before the pinch counts as a zoom */
+  const TWIST_DEADBAND = 0.06;                          /* finger-line rotation (rad, ~3.4 deg) that must be passed before the twist counts as a yaw */
+  const PITCH_DEADBAND_PX = 8;                          /* midpoint vertical travel (px) that must be passed before the slide counts as a pitch */
+  const MIX_RATIO = 0.6;                                /* a component only starts when its motion (px: |distance change|, finger-line arc d*|angle|, midpoint vertical travel) is > 0.6 x the sum of the other two: a pure twist, pinch or slide cannot leak into the others (a one-finger-dominant pinch moves the midpoint by half of its distance change) */
   const DIST_MIN = 24, DIST_MAX = 200;                  /* same clamp as the kit's pinch / wheel */
   const releaseFocus = () => { if (FOCUS.active && FOCUS.sel) { FOCUS.sel = null; FOCUS.from.copy(FOCUS.cur); FOCUS.t = 0; } };   // drop a locked surface pick: the lens focus eases back to the camera target
   const _pr = new THREE.Vector3(), _pu = new THREE.Vector3();
-  const panBy = (dx, dy) => {   // screen pixels -> target move in the camera's screen plane (OrbitControls screenSpacePanning): the content follows the fingers
+  const panBy = (dx, dy) => {   // screen pixels -> target move in the camera's screen plane (OrbitControls screenSpacePanning): the content follows the finger
     const cam = H.camera; cam.updateMatrixWorld();
     const wpp = 2 * Math.tan(THREE.MathUtils.degToRad(cam.fov / 2)) * cam.position.distanceTo(H.target) / Math.max(1, canvas.clientHeight);
     _pr.setFromMatrixColumn(cam.matrixWorld, 0); _pu.setFromMatrixColumn(cam.matrixWorld, 1);
@@ -90,33 +97,37 @@ function pickFocus(cx, cy) {
     T.x = softClamp(nx, T.x, -PAN_LIMIT.x, PAN_LIMIT.x); T.y = softClamp(ny, T.y, PAN_LIMIT.y0, PAN_LIMIT.y1); T.z = softClamp(nz, T.z, -PAN_LIMIT.z, PAN_LIMIT.z);
   };
   const softClamp = (nv, old, lo, hi) => (nv >= lo && nv <= hi) ? nv : (nv > hi ? Math.max(hi, Math.min(nv, old)) : Math.min(lo, Math.max(nv, old)));   // inside: free; outside: may stay or move back toward the box, never further out
-  const twoFinger = (mx, my, d) => {   // one two-finger pointermove: the gesture state `two` was started on the second finger down
-    const g = two; if (!g) return;
-    const lr = Math.log(d / g.dRef);
-    if (Math.abs(lr) > ZOOM_DEADBAND) {   // dolly: only the part beyond the deadband
-      const ex = lr - Math.sign(lr) * ZOOM_DEADBAND; H.view.dist = THREE.MathUtils.clamp(H.view.dist * Math.exp(-ex), DIST_MIN, DIST_MAX); g.dRef *= Math.exp(ex);
-      if (!g.picked) { g.picked = true; pickFocus(mx, my); }   // the surface under the fingers takes the lens focus, once per zoom gesture (round 18)
-    }
-    const trav = Math.hypot(mx - g.m0[0], my - g.m0[1]);
-    if (!g.armed && trav > PAN_ARM_PX && trav > PAN_ZOOM_RATIO * Math.abs(d - g.d0)) { g.armed = true; g.mPrev = g.m0; releaseFocus(); }   // pan starts: free a locked surface first, the focus falls back to the target
-    if (g.armed) { panBy(mx - g.mPrev[0], my - g.mPrev[1]); g.mPrev = [mx, my]; }
-  };
-  H.onStep(() => {   // once per step, from the latest positions of BOTH fingers: the two fingers' move events arrive one after the other, and the half-updated distance between them must not count as a zoom
-    if (!two || myPtrs.size !== 2) return;
-    const [a, b] = [...myPtrs.values()]; twoFinger((a.x + b.x) / 2, (a.y + b.y) / 2, Math.hypot(a.x - b.x, a.y - b.y));
-    pinchPt = [(a.x + b.x) / 2, (a.y + b.y) / 2]; pinchT = performance.now();
+  const orbitBy = (dx, dy) => { H.view.tyaw -= dx * ORBIT.yawK; H.view.tpitch = THREE.MathUtils.clamp(H.view.tpitch + dy * ORBIT.pitchK, ORBIT.pitchMin, ORBIT.pitchMax); };   // the kit's orbit: drag right = yaw down, drag down = pitch up
+  let one = null;   // the live single-finger / left-button drag: { id, x0, y0, prev, tyaw0, tpitch0, armed, ending }
+  H.onStep(function restoreOrbit() {   // the kit orbits on every single-pointer move; put yaw / pitch back (this hook runs before the camera eases to them). `ending`: one last restore after the finger left
+    if (!one) return;
+    H.view.tyaw = one.tyaw0; H.view.tpitch = one.tpitch0; if (one.ending) one = null;
   });
-  // desktop test: right-button drag or Shift + left-button drag = pan (mouse only). Registered before `stamp`, so these events never reach the kit (no orbit, no fold tap) or the tap logic.
-  let mousePan = null;
+  const twoFingerStep = () => {   // one step of the two-finger gesture: three components split with deadbands and mutual guards, from the fingers' latest positions
+    const g = two; if (!g || myPtrs.size !== 2) return;
+    const [a, b] = [...myPtrs.values()], mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2, d = Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)), th = Math.atan2(b.y - a.y, b.x - a.x);
+    let dth = th - g.thLast; dth -= Math.round(dth / (2 * Math.PI)) * 2 * Math.PI; g.thAcc += dth; g.thLast = th;   // unwrapped finger-line angle since the gesture began
+    pinchPt = [mx, my]; pinchT = performance.now();
+    const Z = Math.abs(d - g.d0), T = d * Math.abs(g.thAcc), V = Math.abs(my - g.my0);   // the three motions in px
+    if (!g.zoomOn && Math.abs(Math.log(d / g.d0)) > ZOOM_DEADBAND && Z > MIX_RATIO * (T + V)) { g.zoomOn = true; g.dRef = d; if (!g.picked) { g.picked = true; pickFocus(mx, my); } }   // the surface under the fingers takes the lens focus once per zoom gesture (round 18)
+    if (!g.twistOn && Math.abs(g.thAcc) > TWIST_DEADBAND && T > MIX_RATIO * (Z + V)) { g.twistOn = true; g.thRef = g.thAcc; }
+    if (!g.pitchOn && V > PITCH_DEADBAND_PX && V > MIX_RATIO * (Z + T)) { g.pitchOn = true; g.myRef = my; }
+    if (g.zoomOn) { H.view.dist = THREE.MathUtils.clamp(H.view.dist * g.dRef / d, DIST_MIN, DIST_MAX); g.dRef = d; }
+    if (g.twistOn) { H.view.tyaw += TWIST_YAW_K * THREE.MathUtils.radToDeg(g.thAcc - g.thRef); g.thRef = g.thAcc; }
+    if (g.pitchOn) { H.view.tpitch = THREE.MathUtils.clamp(H.view.tpitch + (my - g.myRef) * ORBIT.pitchK, ORBIT.pitchMin, ORBIT.pitchMax); g.myRef = my; }
+  };
+  H.onStep(twoFingerStep);
+  // desktop: right button or Shift + left button = orbit (mouse only). Registered before `stamp`, so these events never reach the kit (its tap would fold) or the tap logic. Plain left drag is the single-pointer pan below.
+  let mouseOrbit = null;
   canvas.addEventListener('contextmenu', (e) => e.preventDefault());
   addEventListener('pointerdown', (e) => {
     if (e.pointerType !== 'mouse' || e.target !== canvas || !(e.button === 2 || (e.button === 0 && e.shiftKey))) return;
-    mousePan = { id: e.pointerId, x: e.clientX, y: e.clientY }; releaseFocus(); cancelPair(); e.preventDefault(); e.stopImmediatePropagation(); e.stopPropagation();
+    mouseOrbit = { id: e.pointerId, x: e.clientX, y: e.clientY }; cancelPair(); e.preventDefault(); e.stopImmediatePropagation(); e.stopPropagation();
     try { canvas.setPointerCapture(e.pointerId); } catch (_) { /* no capture: the move events still arrive over the page */ }
   }, true);
-  addEventListener('pointermove', (e) => { if (!mousePan || e.pointerId !== mousePan.id) return; panBy(e.clientX - mousePan.x, e.clientY - mousePan.y); mousePan.x = e.clientX; mousePan.y = e.clientY; e.stopImmediatePropagation(); e.stopPropagation(); }, true);
-  const endMousePan = (e) => { if (mousePan && e.pointerId === mousePan.id) { mousePan = null; e.stopImmediatePropagation(); e.stopPropagation(); } };
-  addEventListener('pointerup', endMousePan, true); addEventListener('pointercancel', endMousePan, true);
+  addEventListener('pointermove', (e) => { if (!mouseOrbit || e.pointerId !== mouseOrbit.id) return; orbitBy(e.clientX - mouseOrbit.x, e.clientY - mouseOrbit.y); mouseOrbit.x = e.clientX; mouseOrbit.y = e.clientY; e.stopImmediatePropagation(); e.stopPropagation(); }, true);
+  const endMouseOrbit = (e) => { if (mouseOrbit && e.pointerId === mouseOrbit.id) { mouseOrbit = null; e.stopImmediatePropagation(); e.stopPropagation(); } };
+  addEventListener('pointerup', endMouseOrbit, true); addEventListener('pointercancel', endMouseOrbit, true);
   const cancelPair = () => { lastTapT = -1e4; lastTapXY = null; };
   const invalidate = () => { cancelPair(); for (const p of myPtrs.values()) p.invalid = true; };
   const stamp = (e) => {
@@ -124,16 +135,22 @@ function pickFocus(cx, cy) {
       if (e.target !== canvas || (e.pointerType === 'mouse' && e.button !== 0)) { invalidate(); return; }
       myPtrs.set(e.pointerId, { x: e.clientX, y: e.clientY, moved: 0, invalid: false });
       if (myPtrs.size !== 1 || !e.isPrimary) invalidate();
+      if (myPtrs.size === 1 && e.isPrimary) one = { id: e.pointerId, x0: e.clientX, y0: e.clientY, prev: [e.clientX, e.clientY], tyaw0: H.view.tyaw, tpitch0: H.view.tpitch, armed: false, ending: false };   // round 20: a single finger / left button = pan once it moves past the tap threshold
+      else if (one) one.ending = true;   // a second finger joins: the single-finger drag is over
     } else {
       const p = myPtrs.get(e.pointerId); if (!p) return;
       p.moved += Math.max(Math.abs(e.movementX || 0) + Math.abs(e.movementY || 0), Math.abs(e.clientX - p.x) + Math.abs(e.clientY - p.y));
       p.x = e.clientX; p.y = e.clientY;
-      if (p.moved >= 6) { p.invalid = true; cancelPair(); }
+      if (p.moved >= TAP_PX) { p.invalid = true; cancelPair(); }
+      if (one && one.id === e.pointerId && !one.ending && myPtrs.size === 1 && p.moved >= TAP_PX) {   // single-finger pan: from the touch-down point once past the tap threshold (the content follows the finger)
+        if (!one.armed) { one.armed = true; releaseFocus(); }   // pan starts: free a locked surface first, the focus falls back to the target
+        panBy(e.clientX - one.prev[0], e.clientY - one.prev[1]); one.prev = [e.clientX, e.clientY];
+      }
     }
     if (myPtrs.size === 2) {
       const [a, b] = [...myPtrs.values()], mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2, d = Math.hypot(a.x - b.x, a.y - b.y);
       pinchPt = [mx, my]; pinchT = performance.now();
-      if (e.type === 'pointerdown' || !two) two = { d0: d, dRef: d, m0: [mx, my], mPrev: [mx, my], armed: false, picked: false };   /* round 19: gesture start (pickFocus now waits for the zoom to really start) */
+      if (e.type === 'pointerdown' || !two) two = { d0: Math.max(1, d), dRef: d, th0: Math.atan2(b.y - a.y, b.x - a.x), thLast: Math.atan2(b.y - a.y, b.x - a.x), thAcc: 0, thRef: 0, my0: my, myRef: my, zoomOn: false, twistOn: false, pitchOn: false, picked: false };   /* gesture start; pickFocus waits for the zoom to really start */
       else e.stopPropagation();   // the kit's own pinch never sees a two-finger move; the gesture itself is evaluated once per step from the latest finger positions (twoFingerStep)
     }
   };
@@ -141,19 +158,20 @@ function pickFocus(cx, cy) {
   const drop = (e) => {
     const p = myPtrs.get(e.pointerId), single = myPtrs.size === 1;
     myPtrs.delete(e.pointerId); if (myPtrs.size < 2) { pinchPt = null; two = null; }
+    if (one && one.id === e.pointerId) one.ending = true;
     if (!p || !single || p.invalid || e.type !== 'pointerup' || e.target !== canvas || p.moved + Math.abs(e.clientX - p.x) + Math.abs(e.clientY - p.y) >= 6) { cancelPair(); return; }
     const now = performance.now();
     if (lastTapXY && now - lastTapT < 320 && Math.hypot(e.clientX - lastTapXY[0], e.clientY - lastTapXY[1]) < 48) { pendingReset = true; cancelPair(); }
     else { lastTapT = now; lastTapXY = [e.clientX, e.clientY]; pairOpen = (H.openness ?? 1) > 0.5; }
   };
   addEventListener('pointerup', drop, true); addEventListener('pointercancel', drop, true);
-  addEventListener('blur', () => { invalidate(); myPtrs.clear(); pinchPt = null; two = null; mousePan = null; });
+  addEventListener('blur', () => { invalidate(); myPtrs.clear(); pinchPt = null; two = null; mouseOrbit = null; if (one) one.ending = true; });
   canvas.addEventListener('wheel', (e) => { cancelPair(); const nw = performance.now(); if (nw - wheelT > 350) pickFocus(e.clientX, e.clientY); wheelPt = [e.clientX, e.clientY]; wheelT = nw; }, true);
   H.onStep(() => {   // step hooks run before the camera is placed, so the shifted target is used by this very frame
     if (pendingReset) {   // a double tap was seen since the last step: undo the fold toggle it caused, then reset the camera (see below)
-      pendingReset = false; H.setOpen(pairOpen);
+      pendingReset = false; one = null; two = null; H.setOpen(pairOpen);
       H.view.yaw = H.view.tyaw = DEF.yaw; H.view.pitch = H.view.tpitch = DEF.pitch; H.view.dist = lastDist = DEF.dist;
-      H.target.set(DEF.tx, DEF.ty, DEF.tz); focusReset(); return;   /* round 18: the reset also restores the default focus and lens and drops the picked surface; round 19: the target (so any pan) goes back to the default as well */
+      H.target.set(DEF.tx, DEF.ty, DEF.tz); focusReset(); return;   /* round 18: the reset also restores the default focus and lens and drops the picked surface; round 19: the target (so any pan) goes back to the default as well; round 20: yaw, pitch and distance above cover the twist / slide / pinch, and a leftover single-finger restore is dropped */
     }
     const d = H.view.dist, k = d / lastDist; lastDist = d;
     if (Math.abs(k - 1) < 1e-4) return;
