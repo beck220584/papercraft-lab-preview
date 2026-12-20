@@ -301,28 +301,57 @@ export class PaperSound {
     this.ctx = null; this.next = 0; this.lastSt = null; this.voices = []; this.count = 0; this.muted = false; this.keys = new Map();
   }
   /** Call inside a pointerdown / keydown handler (browsers only allow audio after a gesture). */
-  unlock() {
+  async unlock() {
+    if (document.hidden) return false;
     if (!this.ctx) {
       const AC = window.AudioContext || window.webkitAudioContext;
       try { this.ctx = new AC({ sampleRate: 48000, latencyHint: 'interactive' }); } catch { this.ctx = new AC(); }
       this.chain = buildChain(this.ctx, this.ctx.destination);
-      this.chain.master.gain.value = 0.855 * 2 * this.volume;
+      this.groups = { paper: this.chain.bus };
+      for (const name of ['music', 'events', 'focus-mix']) {
+        const group = this.ctx.createGain();
+        group.connect(this.chain.master);
+        this.groups[name] = group;
+      }
+      this.chain.master.gain.value = this.muted ? 0 : 1.71 * this.volume;
+      this.ctx.onstatechange = () => {
+        if (this.ctx.state !== 'running') this.stop();
+      };
     }
-    if (this.ctx.state === 'suspended') this.ctx.resume();
-    return this.ctx;
+    try {
+      if (this.ctx.state !== 'running') await this.ctx.resume();
+      return !document.hidden && this.ctx.state === 'running';
+    } catch { return false; }
+  }
+  stop() {
+    for (const voice of [...this.voices]) {
+      voice.src.stop();
+      voice.release();
+    }
+    this.keys.clear(); this.next = 0;
+  }
+  setVolume(value) {
+    this.volume = clamp(value, 0, 1);
+    this.setMuted(this.muted);
   }
   setMuted(m) { this.muted = m; if (this.ctx) this.chain.master.gain.setTargetAtTime(m ? 0 : 0.855 * 2 * this.volume, this.ctx.currentTime, 0.015); }
-  _play(buf, level, pan, when) {
+  _play(buf, level, pan, when, spatial = null) {
     const ctx = this.ctx, now = ctx.currentTime;
     this.voices = this.voices.filter((v) => v.end > now);
     if (this.voices.length >= this.maxVoices) return false;
     const ab = ctx.createBuffer(1, buf.length, ctx.sampleRate); ab.getChannelData(0).set(buf);
     const src = ctx.createBufferSource(); src.buffer = ab;
-    const g = ctx.createGain(); g.gain.value = level;
+    const g = ctx.createGain(); g.gain.value = level * (spatial?.gain ?? 1);
     const p = ctx.createStereoPanner(); p.pan.value = clamp(pan, -1, 1) * 0.5;
     src.connect(g); g.connect(p); p.connect(this.chain.bus);
+    const voice = { src, spatial, level, gain: g.gain, end: when + ab.duration, release: () => {
+      src.onended = null;
+      src.disconnect(); g.disconnect(); p.disconnect();
+      this.voices = this.voices.filter(v => v !== voice);
+    } };
+    src.onended = voice.release;
+    this.voices.push(voice);
     src.start(when);
-    this.voices.push({ end: when + ab.duration });
     return true;
   }
   /**
@@ -330,27 +359,27 @@ export class PaperSound {
    * key: one sound per gesture - every part of one piece (all flaps of a tile, both planes of a tree) passes the same
    * key, and only the first within groupWindow speaks. For "nearest / largest wins", use createFlapCollector().
    */
-  flap({ size = 0.5, up = true, pan = 0, distance = 0, seed = null, key = null } = {}) {
-    if (!this.ctx || this.muted || this.ctx.state !== 'running') return false;
+  flap({ spatial = null, voicing = this.flapVoicing, size = 0.5, up = true, pan = 0, distance = 0, seed = null, key = null } = {}) {
+    if (document.hidden || !this.ctx || this.muted || this.ctx.state !== 'running') return false;
     const now = this.ctx.currentTime + 0.004;
     if (key !== null) { const k = `${key}|${up}`, last = this.keys.get(k); if (last !== undefined && now - last < this.groupWindow) return false; this.keys.set(k, now); if (this.keys.size > 512) this.keys.clear(); }
     if (now < this.next - 0.08) return false; // too soon after the previous flap: stay silent
     const dist = 1 / (1 + (distance / this.falloff) ** 4);
-    if (dist < 0.03) return false;
+
     this.voices = this.voices.filter((v) => v.end > this.ctx.currentTime);
     if (this.voices.length >= this.maxVoices) return false; // refused before it can use up the spacing slot
     const sd = seed ?? hashSeed('flap', this.count++);
-    const P = flapParams({ size, up, seed: sd, lastSt: this.lastSt }, this.flapVoicing);
+    const P = flapParams({ size, up, seed: sd, lastSt: this.lastSt }, voicing);
     this.lastSt = P.st;
-    const buf = synthFlap({ size, up, pitch: P.pitch, dur: P.dur, seed: P.synthSeed, air: clamp(distance / (this.falloff * 2), 0, 1), sr: this.ctx.sampleRate }, this.flapVoicing);
+    const buf = synthFlap({ size, up, pitch: P.pitch, dur: P.dur, seed: P.synthSeed, air: clamp(distance / (this.falloff * 2), 0, 1), sr: this.ctx.sampleRate }, voicing);
     const when = Math.max(now, this.next);
     const r = mulberry32(P.synthSeed ^ 0xabc)();
-    this.next = when + this.spacing + (r * 2 - 1) * this.spacingJitter;
-    return this._play(buf, P.level * dist, pan, when);
+    this.next = when + Math.max(0.55, this.spacing + (r * 2 - 1) * this.spacingJitter);
+    return this._play(buf, P.level * (spatial ? 1 : dist), pan, when, spatial);
   }
   /** A footstep (very quiet by design: repeated sounds must sit far below single events). */
   step({ surface = 'grass', foot = 0, pan = 0, seed = null } = {}) {
-    if (!this.ctx || this.muted || this.ctx.state !== 'running') return false;
+    if (document.hidden || !this.ctx || this.muted || this.ctx.state !== 'running') return false;
     const { buf, level } = synthStep({ surface, foot, seed: seed ?? hashSeed('step', this.count++), sr: this.ctx.sampleRate });
     return this._play(buf, level, pan + (foot ? 0.07 : -0.07), this.ctx.currentTime + 0.004);
   }

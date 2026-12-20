@@ -12,6 +12,17 @@
           color: #fff6e4; opacity: .85; letter-spacing: .03em; pointer-events: none; text-shadow: 0 1px 3px #5a3a20; z-index: 3; }
   .vignette { position: fixed; inset: 0; pointer-events: none; z-index: 2;
           background: radial-gradient(ellipse at 50% 42%, rgba(0,0,0,0) 52%, rgba(24,14,4,0.38) 100%); }
+  #audio-lab { position: fixed; top: max(12px, env(safe-area-inset-top)); right: 12px; z-index: 4;
+    max-height: 65vh; overflow: auto; padding: 10px 14px; background: #fff2d9; color: #493731;
+    box-shadow: 2px 4px 0 #271f2544; border-radius: 2px 12px 2px 2px; font: 15px Georgia, serif; }
+  #audio-lab summary { cursor: pointer; font-weight: bold; letter-spacing: .05em; }
+  #audio-lab label { display: flex; align-items: center; gap: 6px; margin: 7px 0; }
+  #audio-lab input { accent-color: #a54c32; max-width: 30vw; }
+  #audio-lab div { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; margin-bottom: 6px; }
+  #audio-lab :is(button,select) { background: #f7dfb9; border: 1px solid #cfae82; color: inherit;
+    border-radius: 3px; min-height: 36px; font-size: 16px; cursor: pointer; flex: 1; }
+  #audio-lab button:active { background: #e8bb91; }
+  #audio-lab small { display: block; max-width: 210px; }
 </style>
 <script type="importmap">{ "imports": { "three": "./lib/three.module.js", "papercraft/": "./" } }</script>
 </head>

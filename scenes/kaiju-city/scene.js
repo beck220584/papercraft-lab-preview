@@ -529,6 +529,7 @@ const monster = new THREE.Group();
   };
 }
 anim.monsterH = place(monster, 24.5, 0, -3, 0.8, { solid: 5 });
+anim.monsterH.paperKind = 'monster';
 H.spots.kaiju = [0, -3, 10, 36];
 // breath ground-spread: two flat flame discs where the beam lands, scaled by the driver during the breath
 {
