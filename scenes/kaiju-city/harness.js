@@ -15,8 +15,7 @@
 import * as THREE from 'three';
 import * as P2 from 'papercraft/lib/paperkit-2d.js';
 import { paperTextures, paperMaterial, makeCard, crossCard, WalkField, fitShadow, hinge, paperLights, enableSoftShadows, PaperPost, PAPER_LIGHT, setPrintScale, cardClips } from 'papercraft/lib/paperkit-3d.js';
-import { cityAudio } from './lib/city-audio.js';
-import { FLAP, hashSeed, renderOffline, encodeWav16 } from 'papercraft/lib/paper-sound.js';
+import { PaperSound, FLAP, hashSeed, renderOffline, encodeWav16 } from 'papercraft/lib/paper-sound.js';
 import { windSway } from 'papercraft/lib/paper-motion.js';
 
 /** Measured light sets of the example world. The prints never change: only light, shadow tint, haze and grade. Night
@@ -556,7 +555,8 @@ export function createHarness({ bounds = { x0: -64, x1: 64, z0: -62, z1: 38 }, g
     moodMixed = false;                              // true once the scene itself changes the light
 
     // choreography: the nearest card lies on top of the flat stack, so it rises first; closing is the exact reverse
-
+    const sound = new PaperSound({ flap: flapVoicing || FLAP });
+    H.audioCtx = () => sound.ctx;   // local patch (papercraft-lab, round 21): the kit's AudioContext (null until the first gesture unlocks it), shared by scene sound effects that ride on it (lib/kaiju-sfx.js)
     const flapEvents = [], _sp = new THREE.Vector3();
     let time = 0;
     const spatialFor = (obj) => {
@@ -566,12 +566,10 @@ export function createHarness({ bounds = { x0: -64, x1: 64, z0: -62, z1: 38 }, g
       _sp.project(camera);
       return { pan: THREE.MathUtils.clamp(_sp.x, -1, 1), distance };
     };
-    const audio = cityAudio(camera, view, hinges, flapVoicing || FLAP, spatialFor);
-    const { sound } = audio;
-    H.recordFlap = (ev = {}, hinge = null, epoch = audio.epoch) => {
+    H.recordFlap = (ev = {}) => {
       const e = { t: time, kind: 'flap', size: ev.size ?? 0.5, up: ev.up !== false, pan: ev.pan ?? 0, distance: ev.distance ?? 0, seed: ev.seed ?? hashSeed('flap', flapEvents.length), key: ev.key ?? null };
       flapEvents.push(e);
-      if (epoch === audio.epoch) audio.play(e, hinge);
+      sound.flap(e);
     };
     H.recordStep = (ev = {}) => {
       const e = { t: time, kind: 'step', surface: ev.surface ?? 'grass', foot: ev.foot ?? 0, pan: ev.pan ?? 0, seed: ev.seed ?? hashSeed('step', flapEvents.length) };
@@ -581,15 +579,13 @@ export function createHarness({ bounds = { x0: -64, x1: 64, z0: -62, z1: 38 }, g
     let up = false;
     // one piece rises (or folds flat) after `delay`, its paper sound placed where it stands
     const fold = (h, open = true, delay = 0) => {
-      const epoch = audio.epoch;
       h.onStart = (hh) => {
         const sp = spatialFor(hh.group);
-        H.recordFlap({ size: hh.size, up: open, key: hh.id, pan: sp.pan, distance: sp.distance, seed: hashSeed('hinge', hh.id, open ? 1 : 0) }, hh, epoch);
+        H.recordFlap({ size: hh.size, up: open, key: hh.id, pan: sp.pan, distance: sp.distance, seed: hashSeed('hinge', hh.id, open ? 1 : 0) });
       };
       h.set(open ? 1 : 0, delay);
     };
     function setOpen(open) {
-      if (up !== open) audio.cover(open);
       up = open;
       const maxOrder = hinges.length ? Math.max(...hinges.map((h) => h.order)) : 0;
       for (const h of hinges) {
@@ -604,7 +600,8 @@ export function createHarness({ bounds = { x0: -64, x1: 64, z0: -62, z1: 38 }, g
     let drag = null;
     // local patch (papercraft-lab): two-finger pinch and mouse-wheel zoom via view.dist; single-pointer behaviour unchanged
     const pointers = new Map(); let pinchD = 0;
-    renderer.domElement.addEventListener('pointerdown', (e) => { pointers.set(e.pointerId, { x: e.clientX, y: e.clientY }); if (pointers.size === 2) { const [a, b] = [...pointers.values()]; pinchD = Math.hypot(a.x - b.x, a.y - b.y); drag = null; } else drag = { x: e.clientX, y: e.clientY, moved: 0 }; });
+    renderer.domElement.addEventListener('pointerdown', (e) => { pointers.set(e.pointerId, { x: e.clientX, y: e.clientY }); if (pointers.size === 2) { const [a, b] = [...pointers.values()]; pinchD = Math.hypot(a.x - b.x, a.y - b.y); drag = null; } else drag = { x: e.clientX, y: e.clientY, moved: 0 }; sound.unlock(); });
+    addEventListener('keydown', () => sound.unlock());     // a player on the keys alone hears it too
     addEventListener('pointermove', (e) => {
       if (pointers.has(e.pointerId)) pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
       if (pointers.size === 2) { const [a, b] = [...pointers.values()]; const d = Math.hypot(a.x - b.x, a.y - b.y); if (pinchD > 0 && d > 0) view.dist = THREE.MathUtils.clamp(view.dist * pinchD / d, 24, 200); pinchD = d; return; }
@@ -844,7 +841,6 @@ export function createHarness({ bounds = { x0: -64, x1: 64, z0: -62, z1: 38 }, g
     let focusAt = null;            // look() focuses the lens on a point; otherwise it follows the hero or target
     let focusBlend = 1; const focusFrom = new THREE.Vector3(), _fg = new THREE.Vector3();
     function render() {
-      audio.update();
       const kd = view.dist / 66;
       if (focusAt) post.focus.copy(focusAt);
       else if (!H.cameraController) {

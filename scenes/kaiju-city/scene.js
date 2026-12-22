@@ -13,6 +13,7 @@ import * as P2 from 'papercraft/lib/paperkit-2d.js';
 import * as P3 from 'papercraft/lib/paperkit-3d.js';
 import { createLife } from 'papercraft/lib/paper-life.js';
 import { createHarness } from './harness.js';
+import { createSfx } from 'papercraft/lib/kaiju-sfx.js';
 
 const C = {
   concrete: '#b3a58c', concrete2: '#aa9c80', walk: '#cbbd9d', asphalt: '#4c463f', asphalt2: '#575046',
@@ -529,7 +530,6 @@ const monster = new THREE.Group();
   };
 }
 anim.monsterH = place(monster, 24.5, 0, -3, 0.8, { solid: 5 });
-anim.monsterH.paperKind = 'monster';
 H.spots.kaiju = [0, -3, 10, 36];
 // breath ground-spread: two flat flame discs where the beam lands, scaled by the driver during the breath
 {
@@ -1572,6 +1572,27 @@ if (!flags.TEST) {
   // 19 spines the charge-up runs 8.95-18.85 s; everything after it is shifted by D (= 1.5 + 6.9 extra seconds vs round 4)
   const D = 8.4, E = 2.7, CYC = 30.6; // R14: append 3.5 s of embers; breath timing unchanged
   let animT = 0;   // animation clock: only advances while the paper world is fully standing
+  // ---- SOUND EFFECTS (round 21, MAX): two AI-generated sounds on top of the kit's paper sound (which is untouched). Web Audio through the kit's own AudioContext (H.audioCtx), so the first-gesture unlock is the same.
+  // Both are EVENT-triggered by the cycle clock `cyc` crossing a time while the world stands (live): nothing plays while folded, nothing is queued for later, nothing resumes after a fold / hidden tab / lock screen.
+  const SFX_VOLUME = 0.8;                         /* master level of both sounds (conservative; MAX tunes by ear) */
+  const SFX_CHARGE = { at: 8.95, climaxAt: 18.85, gain: 0.40, tail: 0.35, url: new URL('./assets/audio/SFX-0002_dorsal-charge_v03.wav', import.meta.url).href };   /* charge: starts with the first spine (cyc 8.95); its climax is stretched to land at 18.85 (the last spine is out); whatever follows the climax is faded within `tail` s so it cannot run into the roar / beam */
+  const SFX_ROAR = { at: 10.55 + D, gain: 0.50, fadeIn: 0.03, fadeOut: 0.60, url: new URL('./assets/audio/SFX-0001_monster-growl_v01.wav', import.meta.url).href };   /* growl: starts with the first roar ring (cyc 18.95), plays its full 3.0 s at natural speed, soft 0.6 s fade-out */
+  const sfx = createSfx({ getCtx: () => H.audioCtx && H.audioCtx(), volume: SFX_VOLUME }); anim.sfx = sfx;
+  sfx.load('charge', SFX_CHARGE.url); sfx.load('growl', SFX_ROAR.url);
+  let sfxPrev = { cyc: 0, live: false };
+  anim.sfxState = () => sfxPrev;   // diagnosis only: the last cycle time and standing state the sound triggers saw
+  const sfxStep = (cyc, live) => {
+    sfx.poll();
+    if (!live) { if (sfxPrev.live) sfx.stopAll(0.15); }   // folding (or still folded): silence, whatever is playing fades out
+    else if (sfxPrev.live) {
+      const a = sfxPrev.cyc, dc = cyc - a;
+      if (dc > 0 && dc < 0.3) {   // an ordinary step forward: a trigger fires only when the clock really crosses it (no catch-up after a long frame, a wrap or a restart)
+        if (a < SFX_CHARGE.at && SFX_CHARGE.at <= cyc) sfx.playExtended('charge', { gain: SFX_CHARGE.gain, length: SFX_CHARGE.climaxAt - SFX_CHARGE.at, tail: SFX_CHARGE.tail });
+        if (a < SFX_ROAR.at && SFX_ROAR.at <= cyc) sfx.playOnce('growl', { gain: SFX_ROAR.gain, fadeIn: SFX_ROAR.fadeIn, fadeOut: SFX_ROAR.fadeOut });
+      }
+    }
+    sfxPrev = { cyc, live };
+  };
   let smokeClock = 0, standClock = 0, flameClock = 0, settleClock = 0;
   const landing = new THREE.Vector3(11.2, 0.05, 7.9), lastDrop = new THREE.Vector3(1e3, 0, 1e3), _lo = new THREE.Vector3(), _ld = new THREE.Vector3(); let dropIdx = 0, lastDropT = -9;   // breath landing point + burn-trail bookkeeping   // entrance-staging clocks (reset whenever the world folds)
   let lastHitT = -9;   // animT of the latest explosion ON the monster: the flinch keys off the event itself (GPT R04), not a fixed time list
@@ -1587,6 +1608,7 @@ if (!flags.TEST) {
     if (standing) animT += dt;
     const tt = animT, live = standing;
     const cyc = tt % CYC;   // the four acts: 0-5 quiet, 5-9 volley, 9-14.5 charge+roar+breath, 14.5-17.5 embers
+    sfxStep(cyc, live);
     // ENTRANCE STAGING (MAX, 2026-12-18): the cast enters in order - buildings finish rising, THEN the
     // flames catch, THEN the smoke climbs, searchlights switch on, and only then do the jets fly in.
     if (openK < 0.5) { smokeClock = 0; standClock = 0; }
